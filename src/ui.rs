@@ -458,6 +458,8 @@ fn document(s: &State, w: f32, h: f32) -> El {
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    // A previewer should feel instant: no travel animations (scrolling still follows input).
+    cx.reduced_motion(true);
     let (w, h) = cx.window_size();
     let h = (h - BAR).max(1.);
     let body = match &s.content {
