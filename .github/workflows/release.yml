@@ -92,5 +92,5 @@ jobs:
             gh release delete "$tag" --yes --cleanup-tag || true
             gh release create "$tag" "dist/${ASSET}" --prerelease --target "${GITHUB_SHA}" \
               --title "Nightly (${GITHUB_SHA::7})" \
-              --notes "Latest build of main at ${GITHUB_SHA}. Install: gh api repos/dommcdev/sashimi/contents/install.sh -H 'Accept: application/vnd.github.raw' | sh"
+              --notes "Latest build of main at ${GITHUB_SHA}. Install: curl -fsSL https://raw.githubusercontent.com/dommcdev/sashimi/main/install.sh | sh"
           fi

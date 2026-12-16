@@ -28,10 +28,10 @@ Spreadsheets and slides are not supported yet.
 
 ## Install
 
-CI builds every push to `main` as the `nightly` release (and `v*` tags as versioned releases) on current Arch Linux. With a logged-in `gh`:
+CI builds every push to `main` as the `nightly` release (and `v*` tags as versioned releases) on current Arch Linux:
 
 ```sh
-gh api repos/dommcdev/sashimi/contents/install.sh -H 'Accept: application/vnd.github.raw' | sh
+curl -fsSL https://raw.githubusercontent.com/dommcdev/sashimi/main/install.sh | sh
 ```
 
 This installs `~/.local/bin/sashimi`, registers it as Nautilus' previewer and restarts any running copy. It needs `poppler-glib`, `libjpeg-turbo` and `cairo`, plus GStreamer for media and optionally FFmpeg for video posters. Rerun it to update, including after an Arch Poppler soname bump.

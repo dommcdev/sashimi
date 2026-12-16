@@ -1,8 +1,7 @@
 #!/bin/sh
 # Installs the latest Sashimi build into ~/.local/bin and makes it Nautilus' previewer.
-# The repository is private, so this downloads with an authenticated `gh`:
 #
-#   gh api repos/dommcdev/sashimi/contents/install.sh -H 'Accept: application/vnd.github.raw' | sh
+#   curl -fsSL https://raw.githubusercontent.com/dommcdev/sashimi/main/install.sh | sh
 #
 # SASHIMI_VERSION=v0.1.0 picks a release (default: nightly, the latest build of main).
 # Builds target current Arch Linux; rerun after a Poppler soname bump.
@@ -16,13 +15,15 @@ SERVICE="${XDG_DATA_HOME:-$HOME/.local/share}/dbus-1/services/org.gnome.Nautilus
 MARKER='# Sashimi preview service'
 
 [ "$(uname -m)" = x86_64 ] || { echo "sashimi: only x86_64 Linux builds are published" >&2; exit 1; }
-command -v gh >/dev/null || { echo "sashimi: needs the GitHub CLI (gh), logged in" >&2; exit 1; }
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 echo "Downloading Sashimi ($TAG)…"
-gh release download "$TAG" -R "$REPO" -p "$ASSET" -D "$tmp"
+curl -fL --progress-bar -o "$tmp/$ASSET" "https://github.com/$REPO/releases/download/$TAG/$ASSET" || {
+    echo "sashimi: download failed (no release '$TAG'?). See https://github.com/$REPO/releases" >&2
+    exit 1
+}
 tar -xzf "$tmp/$ASSET" -C "$tmp"
 
 missing=$(ldd "$tmp/sashimi/sashimi" | grep 'not found' || true)
