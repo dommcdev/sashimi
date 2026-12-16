@@ -27,12 +27,21 @@ struct State {
     detail: String,
     page: usize,
     zoom: ui::Zoom,
-    scroll_delta: f32,
+    scroll: std::rc::Rc<ui::Scroll>,
+    track: ui::Track,
+    /// Keep `page` through programmatic scrolls (a page jump or zoom), not a drag.
+    held: bool,
+    /// Renders PDF pages in place of the loader for headless snapshots.
+    snapshot: Option<preview::Backend>,
 }
 
 impl State {
     fn id(&self) -> u64 {
         self.job.as_ref().map_or(0, |j| j.id)
+    }
+
+    fn view_key(&self) -> String {
+        format!("pages-{}", self.id())
     }
 
     fn reset(&mut self) {
@@ -71,35 +80,122 @@ impl State {
     fn pages(&self) -> usize {
         match &self.content {
             Some(Content::Word(doc)) => doc.page_count(),
-            Some(Content::Pdf { pages, .. }) => *pages,
+            Some(Content::Pdf { sizes, .. }) => sizes.len(),
             _ => 0,
         }
     }
 
-    fn go(&mut self, page: usize) {
+    /// The document's pages laid out for a view `width` points wide at zoom `zoom`.
+    fn layout_at(&self, width: f32, zoom: f32) -> Option<ui::Pages> {
+        let sizes = match &self.content {
+            Some(Content::Word(doc)) => (0..doc.page_count()).map(|i| doc.size(i)).collect(),
+            Some(Content::Pdf { sizes, .. }) => sizes.clone(),
+            _ => return None,
+        };
+        Some(ui::Pages::new(&sizes, width, zoom))
+    }
+
+    fn layout(&self, width: f32) -> Option<ui::Pages> {
+        self.layout_at(width, self.zoom.factor)
+    }
+
+    /// Scrolls the document so `page` shows from its top.
+    fn go(&mut self, page: usize, tx: &mut Tx) {
         let page = page.min(self.pages().saturating_sub(1));
-        if page == self.page {
+        let [x, _, w, _] = self.scroll.at.get();
+        if let Some(pages) = self.layout(w) {
+            self.page = page;
+            self.held = true;
+            tx.scroll_to(self.view_key(), x, pages.tops[page]);
+        }
+    }
+
+    /// Takes the document view's latest report of what it shows.
+    fn follow(&mut self) -> bool {
+        let Some(track) = self.scroll.report.take() else {
+            return false;
+        };
+        self.page = track.page;
+        self.track = track;
+        if let Some(Content::Pdf { rendered, .. }) = &mut self.content {
+            let (lo, hi) = track.near;
+            rendered.retain(|r| (lo..hi).contains(&r.0));
+        }
+        self.request();
+        true
+    }
+
+    /// Asks for the PDF pages near the view that are missing, or too coarse when zoomed:
+    /// the current page first, then the rest in view, then those below and above.
+    fn request(&mut self) {
+        let Some(Content::Pdf { rendered, .. }) = &self.content else {
+            return;
+        };
+        let t = self.track;
+        let zoomed = self.zoom.factor > 1.;
+        let order = std::iter::once(t.page)
+            .chain(t.visible.0..t.visible.1)
+            .chain(t.visible.1..t.near.1)
+            .chain((t.near.0..t.visible.0).rev());
+        let mut want = Vec::new();
+        for i in order {
+            let large = zoomed && (t.visible.0..t.visible.1).contains(&i);
+            if !want.iter().any(|w: &(usize, bool)| w.0 == i)
+                && !rendered.iter().any(|r| r.0 == i && (r.1 || !large))
+            {
+                want.push((i, large));
+            }
+        }
+        if want.is_empty() {
             return;
         }
-        self.page = page;
-        self.zoom.pan = [0.; 2];
-        if matches!(self.content, Some(Content::Pdf { .. })) {
-            self.render(page, self.zoom.factor > 1.);
+        let Some(job) = &self.job else {
+            return;
+        };
+        let (id, mut job) = (job.id, job.clone());
+        if let Some(loader) = &self.loader {
+            job.pages = want;
+            loader.load(job);
+        } else if let Some(mut backend) = self.snapshot.take() {
+            for (i, large) in want {
+                if let Some(Ok(pixels)) = backend.render(id, i, large) {
+                    self.receive_page(i, large, pixels);
+                }
+            }
+            self.snapshot = Some(backend);
         }
     }
 
-    fn render(&mut self, page: usize, large: bool) {
-        if let (Some(job), Some(loader)) = (&mut self.job, &self.loader) {
-            job.page = page;
-            job.large = large;
-            loader.load(job.clone());
+    /// Keeps a rendered PDF page if it is still near the view.
+    fn receive_page(&mut self, index: usize, large: bool, pixels: rune::Pixels) -> bool {
+        let (lo, hi) = self.track.near;
+        let Some(Content::Pdf { rendered, .. }) = &mut self.content else {
+            return false;
+        };
+        if !(lo..hi).contains(&index) {
+            return false;
         }
+        match rendered.iter_mut().find(|r| r.0 == index) {
+            Some(r) if r.1 && !large => return false,
+            Some(r) => *r = (index, large, pixels),
+            None => rendered.push((index, large, pixels)),
+        }
+        true
     }
 
-    fn magnify(&mut self, factor: f32, anchor: [f32; 2]) {
+    fn magnify(&mut self, factor: f32, anchor: [f32; 2], tx: &mut Tx) {
         let old = self.zoom.factor;
         let factor = factor.clamp(1., 8.);
         self.zoom.factor = factor;
+        let [x, y, w, h] = self.scroll.at.get();
+        if let (Some(before), Some(after)) = (self.layout_at(w, old), self.layout(w)) {
+            let (ax, ay) = (w / 2. + anchor[0], h / 2. + anchor[1]);
+            let [nx, ny] = before.map(&after, [x + ax, y + ay]);
+            tx.scroll_to_instant(self.view_key(), (nx - ax).max(0.), (ny - ay).max(0.));
+            self.held = true;
+            self.request();
+            return;
+        }
         for (offset, point) in self.zoom.pan.iter_mut().zip(anchor) {
             *offset = if factor == 1. {
                 0.
@@ -108,11 +204,12 @@ impl State {
             };
         }
         if factor > 1.
-            && self.job.as_ref().is_some_and(|j| !j.large)
-            && (matches!(&self.content,Some(Content::Picture(p)) if p.reduced())
-                || matches!(self.content, Some(Content::Pdf { .. })))
+            && matches!(&self.content,Some(Content::Picture(p)) if p.reduced())
+            && let (Some(job), Some(loader)) = (&mut self.job, &self.loader)
+            && !job.large
         {
-            self.render(self.page, true);
+            job.large = true;
+            loader.load(job.clone());
         }
     }
 
@@ -144,13 +241,13 @@ fn key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         (Key::Escape, _) | (_, " " | "q") => tx.close_window(),
         (Key::Enter, _) | (_, "o") => s.open(tx),
         (_, "f") => tx.toggle_full_screen(),
-        (_, "+" | "=") => s.magnify(s.zoom.factor * 1.25, [0.; 2]),
-        (_, "-") => s.magnify(s.zoom.factor / 1.25, [0.; 2]),
-        (_, "0") => s.magnify(1., [0.; 2]),
-        (Key::PageDown, _) | (_, "]") if s.pages() > 0 => s.go(s.page + 1),
-        (Key::PageUp, _) | (_, "[") if s.pages() > 0 => s.go(s.page.saturating_sub(1)),
-        (Key::Home, _) if s.pages() > 0 => s.go(0),
-        (Key::End, _) if s.pages() > 0 => s.go(s.pages() - 1),
+        (_, "+" | "=") => s.magnify(s.zoom.factor * 1.25, [0.; 2], tx),
+        (_, "-") => s.magnify(s.zoom.factor / 1.25, [0.; 2], tx),
+        (_, "0") => s.magnify(1., [0.; 2], tx),
+        (Key::PageDown, _) | (_, "]") if s.pages() > 0 => s.go(s.page + 1, tx),
+        (Key::PageUp, _) | (_, "[") if s.pages() > 0 => s.go(s.page.saturating_sub(1), tx),
+        (Key::Home, _) if s.pages() > 0 => s.go(0, tx),
+        (Key::End, _) if s.pages() > 0 => s.go(s.pages() - 1, tx),
         (_, "k" | "p") if let Some(m) = &mut s.media => m.toggle(),
         (_, "m") if let Some(m) = &mut s.media => m.mute(),
         (_, "j") if let Some(m) = &mut s.media => m.seek_by(-10.),
@@ -166,11 +263,12 @@ fn key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if let Some(service) = &s.service {
                 service.select(dir);
             } else if s.pages() > 0 {
-                s.go(if dir % 2 == 0 {
+                let page = if dir % 2 == 0 {
                     s.page.saturating_sub(1)
                 } else {
                     s.page + 1
-                });
+                };
+                s.go(page, tx);
             } else if let Some(m) = &mut s.media {
                 m.seek_by(if dir % 2 == 0 { -5. } else { 5. });
             } else {
@@ -193,9 +291,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             s.waker = Some(waker);
             s.setup_content();
         }),
-        poll: Some(|s, _, tx| match &s.content {
-            Some(Content::Word(doc)) => doc.poll(),
-            _ => s.media.as_mut().is_some_and(|m| m.poll(tx)),
+        poll: Some(|s, _, tx| {
+            s.follow()
+                | match &s.content {
+                    Some(Content::Word(doc)) => doc.poll(),
+                    _ => s.media.as_mut().is_some_and(|m| m.poll(tx)),
+                }
         }),
         min_size: Some((350., 220.)),
         ..AppSpec::new("Sashimi", (920., 680.), State::default, ui::view)
@@ -215,6 +316,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut backend = preview::Backend::default();
             let (content, detail) = backend.load(&job, true, |_| {})?;
             state.receive(content, detail);
+            if let (Some(Content::Pdf { sizes, .. }), Some(pdf)) =
+                (&mut state.content, &backend.pdf)
+            {
+                *sizes = pdf.sizes(true);
+            }
+            state.snapshot = Some(backend);
         }
         state.job = Some(job);
     }

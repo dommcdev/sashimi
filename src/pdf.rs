@@ -3,6 +3,10 @@ use gio::prelude::*;
 use rune::Pixels;
 use std::{collections::VecDeque, path::Path};
 
+/// Rendered pages kept on the worker for scrolling back: a few normal pages or one or two
+/// detail renders.
+const BUDGET: usize = 48 << 20;
+
 /// Lives on the PDF worker. Poppler never crosses threads.
 pub struct Pdf {
     pub request: u64,
@@ -23,17 +27,38 @@ impl Pdf {
         })
     }
 
-    pub fn len(&self) -> usize {
-        self.doc.n_pages() as usize
+    /// Page sizes in points, for laying out pages before they render: every page's, or (cheap
+    /// for long documents) the first page's for all of them.
+    pub fn sizes(&self, all: bool) -> Vec<[f32; 2]> {
+        let mut last = [612., 792.];
+        let n = self.doc.n_pages();
+        let mut sizes: Vec<_> = (0..if all { n } else { 1 })
+            .map(|i| {
+                if let Some((w, h)) = self.doc.page(i).map(|p| p.size())
+                    && w.is_finite()
+                    && h.is_finite()
+                    && w > 0.
+                    && h > 0.
+                {
+                    last = [w as f32, h as f32];
+                }
+                last
+            })
+            .collect();
+        sizes.resize(n as usize, last);
+        sizes
     }
 
     pub fn page(&mut self, index: usize, large: bool) -> Result<Pixels> {
-        if let Some((_, _, pixels)) = self
+        if let Some(at) = self
             .pages
             .iter()
-            .find(|(i, big, _)| *i == index && (*big || !large))
+            .position(|(i, big, _)| *i == index && (*big || !large))
         {
-            return Ok(pixels.clone());
+            let hit = self.pages.remove(at).unwrap();
+            let pixels = hit.2.clone();
+            self.pages.push_front(hit);
+            return Ok(pixels);
         }
         let page = self
             .doc
@@ -60,10 +85,14 @@ impl Pdf {
             pixel.copy_from_slice(&[(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, 255]);
         }
         let pixels = Pixels::from_rgba(w as u32, h as u32, rgba);
-        // Three normal pages, or one detail render, within ~35 MiB.
-        self.pages.retain(|(_, big, _)| !*big && !large);
+        self.pages.retain(|(i, _, _)| *i != index);
         self.pages.push_front((index, large, pixels.clone()));
-        self.pages.truncate(3);
+        let mut total = 0;
+        self.pages.retain(|(_, _, p)| {
+            let (w, h) = p.size();
+            total += w as usize * h as usize * 4;
+            total <= BUDGET
+        });
         Ok(pixels)
     }
 }

@@ -3,9 +3,11 @@ use crate::{
     preview::{self, Content, Entry},
 };
 use rune::{
-    Color, Cx, Drag, El, Icon, Phase, SurfaceFit, Tx, col, el, icon, row, text,
+    Color, Cx, Drag, El, GrowthSpec, Icon, Phase, ScrollSource, SurfaceFit, Tx, col, el, icon, row,
+    text,
     tok::{Family, TextStyle},
 };
+use std::{cell::Cell, rc::Rc};
 
 const BAR: f32 = 44.;
 const WHITE: u32 = 0xf6f6f8;
@@ -92,18 +94,18 @@ fn toolbar(s: &State, width: f32, full: bool) -> El {
     let pages = s.pages();
     if pages > 1 {
         strip = strip
-            .child(button(&PREV, "Previous page  ·  PgUp", |s, _| {
-                s.go(s.page.saturating_sub(1))
+            .child(button(&PREV, "Previous page  ·  PgUp", |s, tx| {
+                s.go(s.page.saturating_sub(1), tx)
             }))
             .child(label(format!("{} / {pages}", s.page + 1), 13., 500., WHITE))
-            .child(button(&NEXT, "Next page  ·  PgDn", |s, _| {
-                s.go(s.page + 1)
+            .child(button(&NEXT, "Next page  ·  PgDn", |s, tx| {
+                s.go(s.page + 1, tx)
             }));
     }
     if width >= 530. && (pages > 0 || matches!(s.content, Some(Content::Picture(_)))) {
         strip = strip
-            .child(button(&MINUS, "Zoom out  ·  −", |s, _| {
-                s.magnify(s.zoom.factor / 1.25, [0.; 2])
+            .child(button(&MINUS, "Zoom out  ·  −", |s, tx| {
+                s.magnify(s.zoom.factor / 1.25, [0.; 2], tx)
             }))
             .child(
                 row()
@@ -114,7 +116,7 @@ fn toolbar(s: &State, width: f32, full: bool) -> El {
                     .hover_fill(Color::srgb(0x41454b))
                     .label("Fit to window")
                     .help("Fit to window  ·  0")
-                    .on_press(|s: &mut State| s.magnify(1., [0.; 2]))
+                    .on_press(|s: &mut State, tx: &mut Tx| s.magnify(1., [0.; 2], tx))
                     .child(label(
                         if s.zoom.factor == 1. {
                             "Fit".into()
@@ -126,8 +128,8 @@ fn toolbar(s: &State, width: f32, full: bool) -> El {
                         MUTED,
                     )),
             )
-            .child(button(&PLUS, "Zoom in  ·  +", |s, _| {
-                s.magnify(s.zoom.factor * 1.25, [0.; 2])
+            .child(button(&PLUS, "Zoom in  ·  +", |s, tx| {
+                s.magnify(s.zoom.factor * 1.25, [0.; 2], tx)
             }));
     }
     strip
@@ -189,23 +191,13 @@ fn message(msg: &str) -> El {
 }
 
 fn canvas(s: &State, w: f32, h: f32) -> El {
+    let Some(Content::Picture(p)) = &s.content else {
+        return el();
+    };
     let z = s.zoom.factor;
     let (cw, ch) = (w * z, h * z);
-    let (page, aspect) = match &s.content {
-        Some(Content::Word(doc)) => (doc.view(s.page, cw, ch), doc.aspect(s.page)),
-        _ => {
-            let pixels = match &s.content {
-                Some(Content::Picture(p)) => &p.pixels,
-                Some(Content::Pdf { pixels, .. }) => pixels,
-                _ => return el(),
-            };
-            let (iw, ih) = pixels.size();
-            (
-                el().size(cw, ch).pixels_fit(pixels, SurfaceFit::Fit),
-                iw as f32 / ih.max(1) as f32,
-            )
-        }
-    };
+    let (iw, ih) = p.pixels.size();
+    let aspect = iw as f32 / ih.max(1) as f32;
     let limit = [
         ((cw.min(ch * aspect) - w) * 0.5).max(0.),
         ((ch.min(cw / aspect) - h) * 0.5).max(0.),
@@ -216,9 +208,17 @@ fn canvas(s: &State, w: f32, h: f32) -> El {
     ];
     el().clip_x()
         .clip_y()
-        .child(page.absolute((w - cw) * 0.5 + pan[0], (h - ch) * 0.5 + pan[1]))
+        .child(
+            el().size(cw, ch)
+                .pixels_fit(&p.pixels, SurfaceFit::Fit)
+                .absolute((w - cw) * 0.5 + pan[0], (h - ch) * 0.5 + pan[1]),
+        )
         .on_magnify(move |s: &mut State, e, tx| {
-            s.magnify(s.zoom.factor * (1. + e.delta), [e.x - w / 2., e.y - h / 2.]);
+            s.magnify(
+                s.zoom.factor * (1. + e.delta),
+                [e.x - w / 2., e.y - h / 2.],
+                tx,
+            );
             tx.instant();
             true
         })
@@ -229,6 +229,7 @@ fn canvas(s: &State, w: f32, h: f32) -> El {
                     s.magnify(
                         if s.zoom.factor > 1. { 1. } else { 2. },
                         [d.x - w / 2., d.y - h / 2.],
+                        tx,
                     );
                 }
             } else if d.phase == Phase::Move {
@@ -244,20 +245,7 @@ fn canvas(s: &State, w: f32, h: f32) -> El {
             if e.mods.ctrl {
                 return false;
             }
-            if s.pages() > 0 && s.zoom.factor == 1. {
-                if e.dy == 0. || e.momentum {
-                    return true;
-                }
-                s.scroll_delta += e.dy;
-                if !e.precise || s.scroll_delta.abs() >= 90. {
-                    s.go(if e.dy < 0. {
-                        s.page + 1
-                    } else {
-                        s.page.saturating_sub(1)
-                    });
-                    s.scroll_delta = 0.;
-                }
-            } else if e.precise && z > 1. {
+            if e.precise && z > 1. {
                 s.zoom.pan = [
                     (pan[0] + e.dx).clamp(-limit[0], limit[0]),
                     (pan[1] + e.dy).clamp(-limit[1], limit[1]),
@@ -266,10 +254,206 @@ fn canvas(s: &State, w: f32, h: f32) -> El {
                 s.magnify(
                     z * if e.dy > 0. { 1.25 } else { 0.8 },
                     [e.x - w / 2., e.y - h / 2.],
+                    tx,
                 );
             }
             tx.instant();
             true
+        })
+}
+
+/// Space above each page and below the last.
+pub const GAP: f32 = 12.;
+/// Side margin.
+const SIDE: f32 = 24.;
+
+/// Where each page of a document sits in the continuous view, in content points.
+pub struct Pages {
+    /// Each page's drawn size.
+    pub sizes: Vec<[f32; 2]>,
+    /// Each row's top (a row is the gap and its page below), then the end of the last row.
+    pub tops: Vec<f32>,
+    pub width: f32,
+}
+
+/// Which pages the view shows: the most visible one, those in view, and those within about a
+/// screen of it (to render ahead). Ranges are half-open.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Track {
+    pub page: usize,
+    pub visible: (usize, usize),
+    pub near: (usize, usize),
+}
+
+/// Where the document view is scrolled, and its latest report for `poll`.
+#[derive(Default)]
+pub struct Scroll {
+    /// x and y offsets, then the view's width and height.
+    pub at: Cell<[f32; 4]>,
+    pub report: Cell<Option<Track>>,
+}
+
+impl Pages {
+    /// Pages of `raw` size in points, fit to `view` points wide but no larger than actual size
+    /// (96 dpi), times `zoom`. Pages scale alike, by the first page's fit, but none grows wider
+    /// than the fit width.
+    pub fn new(raw: &[[f32; 2]], view: f32, zoom: f32) -> Self {
+        let first = raw.first().map_or(612., |r| r[0]);
+        let fit = (view - 2. * SIDE).clamp(120., first * 4. / 3.) * zoom;
+        let k = fit / first;
+        let sizes: Vec<_> = raw
+            .iter()
+            .map(|&[w, h]| {
+                let k = k.min(fit / w);
+                [w * k, h * k]
+            })
+            .collect();
+        let mut tops = Vec::with_capacity(sizes.len() + 1);
+        let mut y = 0.;
+        tops.push(y);
+        for [_, h] in &sizes {
+            y += GAP + h;
+            tops.push(y);
+        }
+        let widest = sizes.iter().fold(0f32, |m, s| m.max(s[0]));
+        Self {
+            sizes,
+            tops,
+            width: view.max(widest + 2. * SIDE),
+        }
+    }
+
+    fn left(&self, i: usize) -> f32 {
+        (self.width - self.sizes[i][0]) * 0.5
+    }
+
+    /// Rows overlapping `a..b`.
+    fn rows(&self, a: f32, b: f32) -> (usize, usize) {
+        let n = self.sizes.len();
+        let lo = self.tops[1..].partition_point(|&t| t <= a).min(n - 1);
+        let hi = self.tops[..n].partition_point(|&t| t < b).clamp(lo + 1, n);
+        (lo, hi)
+    }
+
+    pub fn track(&self, y: f32, h: f32) -> Track {
+        let visible = self.rows(y, y + h);
+        let shown = |i: usize| (self.tops[i + 1].min(y + h) - (self.tops[i] + GAP).max(y)).max(0.);
+        let mut page = visible.0;
+        for i in visible.0..visible.1 {
+            if shown(i) > shown(page) + 0.5 {
+                page = i;
+            }
+        }
+        Track {
+            page,
+            visible,
+            near: self.rows(y - h, y + 2. * h),
+        }
+    }
+
+    /// Where content point `[x, y]` here lies in `to`, the same pages at another zoom.
+    pub fn map(&self, to: &Pages, [x, y]: [f32; 2]) -> [f32; 2] {
+        let i = self.rows(y, y).0;
+        let ([w, h], [w2, h2]) = (self.sizes[i], to.sizes[i]);
+        [
+            to.left(i) + (x - self.left(i)) / w * w2,
+            to.tops[i] + GAP + (y - self.tops[i] - GAP) / h * h2,
+        ]
+    }
+}
+
+fn sheet(s: &State, i: usize, [w, h]: [f32; 2]) -> El {
+    match &s.content {
+        Some(Content::Word(doc)) => doc.view(i, w, h),
+        Some(Content::Pdf { rendered, .. }) => {
+            let page = el().size(w, h).fill(Color::srgb(0xffffff));
+            match rendered.iter().find(|r| r.0 == i) {
+                Some((_, _, pixels)) => page.pixels_fit(pixels, SurfaceFit::Fit),
+                None => page,
+            }
+        }
+        _ => el(),
+    }
+}
+
+/// PDF and word processor pages in one column that scrolls, rendering only what is near view.
+fn document(s: &State, w: f32, h: f32) -> El {
+    let Some(pages) = s.layout(w) else {
+        return el();
+    };
+    let pages = Rc::new(pages);
+    let (rows, heights) = (pages.clone(), pages.clone());
+    let (scroll, waker, track, page, held) =
+        (s.scroll.clone(), s.waker.clone(), s.track, s.page, s.held);
+    let key = s.view_key();
+    let view = col()
+        .key(key.clone())
+        .scroll_xy()
+        .w_full()
+        .h_full()
+        .on_scroll_offset(move |at| {
+            let [x, y] = at.offset;
+            scroll.at.set([x, y, w, at.viewport[1]]);
+            let mut next = pages.track(y, at.viewport[1]);
+            if held && at.source == ScrollSource::Programmatic {
+                next.page = page;
+            }
+            if next != track || next.page != page {
+                scroll.report.set(Some(next));
+                if let Some(wake) = &waker {
+                    wake();
+                }
+            }
+        })
+        .child(
+            col()
+                .key("pages")
+                .w(rows.width)
+                .pb(GAP)
+                .growth(GrowthSpec::default())
+                .virtual_rows_version(rows.sizes.len())
+                .virtual_rows(
+                    rows.sizes.len(),
+                    rows.tops[1],
+                    |_: &State, i| format!("p{i}").into(),
+                    move |s: &State, i| {
+                        let size = rows.sizes[i];
+                        row()
+                            .w_full()
+                            .h(GAP + size[1])
+                            .pt(GAP)
+                            .justify_center()
+                            .child(sheet(s, i, size))
+                    },
+                )
+                .virtual_row_heights(move |_: &State, i| heights.tops[i + 1] - heights.tops[i]),
+        );
+    el().child(view)
+        .on_magnify(move |s: &mut State, e, tx| {
+            s.magnify(
+                s.zoom.factor * (1. + e.delta),
+                [e.x - w / 2., e.y - h / 2.],
+                tx,
+            );
+            tx.instant();
+            true
+        })
+        .on_drag(move |s: &mut State, d: &mut Drag, tx| {
+            let [x, y, ..] = s.scroll.at.get();
+            if d.phase == Phase::Down {
+                d.set_data_xy([x, y]);
+                if d.clicks == 2 {
+                    s.magnify(
+                        if s.zoom.factor > 1. { 1. } else { 2. },
+                        [d.x - w / 2., d.y - h / 2.],
+                        tx,
+                    );
+                }
+            } else if d.phase == Phase::Move {
+                let [x, y] = d.data_xy();
+                s.held = false;
+                tx.scroll_to_instant(key.clone(), x - d.dx, y - d.dy);
+            }
         })
 }
 
@@ -295,6 +479,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .wrap(),
             ),
         Some(Content::Message(m)) => message(m),
+        Some(Content::Pdf { .. } | Content::Word(_)) => document(s, w, h),
         Some(_) => canvas(s, w, h),
         None => s
             .thumbnail
@@ -307,4 +492,50 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .fill(Color::srgb(0x191b1f))
         .child(toolbar(s, w, cx.is_full_screen()))
         .child(body.w_full().grow(1.).min_h(0.))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A4: [f32; 2] = [595., 842.];
+
+    #[test]
+    fn pages_fit_width_up_to_actual_size() {
+        let pages = Pages::new(&[A4; 3], 600., 1.);
+        assert_eq!(pages.sizes[0][0], 600. - 2. * SIDE);
+        let wide = Pages::new(&[A4; 3], 3000., 1.);
+        assert_eq!(wide.sizes[0][0], 595. * 4. / 3.);
+        assert_eq!(wide.width, 3000.);
+        let zoomed = Pages::new(&[A4; 3], 600., 2.);
+        assert_eq!(zoomed.width, zoomed.sizes[0][0] + 2. * SIDE);
+        assert_eq!(pages.tops.len(), 4);
+        assert_eq!(pages.tops[1], GAP + pages.sizes[0][1]);
+    }
+
+    #[test]
+    fn track_picks_the_most_visible_page() {
+        let pages = Pages::new(&[A4; 10], 600., 1.);
+        let row = pages.tops[1];
+        let t = pages.track(0., 500.);
+        assert_eq!((t.page, t.visible, t.near), (0, (0, 1), (0, 2)));
+        // Mostly page 2 (index 1) in view, with page 1's bottom above it.
+        let t = pages.track(row * 1.3, row);
+        assert_eq!((t.page, t.visible), (1, (1, 3)));
+        assert_eq!(t.near, (0, 4));
+        let end = pages.track(pages.tops[10] - 300., 300.);
+        assert_eq!((end.page, end.visible, end.near), (9, (9, 10), (9, 10)));
+    }
+
+    #[test]
+    fn zoom_keeps_a_point_on_its_page() {
+        let fit = Pages::new(&[A4; 5], 800., 1.);
+        let zoomed = Pages::new(&[A4; 5], 800., 2.);
+        let point = [fit.left(2) + fit.sizes[2][0] / 4., fit.tops[2] + GAP + 100.];
+        let [x, y] = fit.map(&zoomed, point);
+        assert!((x - (zoomed.left(2) + zoomed.sizes[2][0] / 4.)).abs() < 0.01);
+        assert!((y - (zoomed.tops[2] + GAP + 200.)).abs() < 0.01);
+        let back = zoomed.map(&fit, [x, y]);
+        assert!((back[0] - point[0]).abs() < 0.01 && (back[1] - point[1]).abs() < 0.01);
+    }
 }

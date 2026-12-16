@@ -107,11 +107,12 @@ impl Word {
         self.layout.pages.len()
     }
 
-    pub fn aspect(&self, index: usize) -> f32 {
+    /// Page `index`'s size in points.
+    pub fn size(&self, index: usize) -> [f32; 2] {
         self.layout
             .pages
             .get(index)
-            .map_or(1., |page| page.w / page.h.max(1.))
+            .map_or([612., 792.], |page| [page.w.max(1.), page.h.max(1.)])
     }
 
     /// Page `index` (zero-based) scaled to fit `width` × `height`, centred there.
