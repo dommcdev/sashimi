@@ -10,6 +10,8 @@ It previews:
 - **Video and audio:** GStreamer playback with seek, pause and mute; audio shows tags and cover art. A video shows a still first frame (freedesktop thumbnail or single-threaded FFmpeg) until playback starts.
 - **Text** (first 64 KiB, UTF-8/UTF-16), **folders** and **ZIP-based archives** (as listings).
 
+Remote files from Nautilus (SMB, SFTP, and other gvfs locations) work too. Sashimi reads them through gvfs' FUSE path when it exists. Otherwise it copies the file into a small cache (`~/.cache/sashimi/remote`, last 8 files) with a progress message, mounting the share first if needed. Remote folders are listed through GIO. `sashimi` and `sashimi --toggle` also accept such URIs.
+
 Spreadsheets and slides are not supported yet.
 
 ![Sashimi displaying the synthetic photo fixture](bench/preview.png)

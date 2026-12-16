@@ -7,6 +7,7 @@ mod media;
 mod pdf;
 mod picture;
 mod preview;
+mod remote;
 mod ui;
 mod word;
 
@@ -23,6 +24,8 @@ struct State {
     waker: Option<Waker>,
     content: Option<Content>,
     thumbnail: Option<rune::Pixels>,
+    /// Shown while a slow (usually remote) file loads.
+    loading: Option<String>,
     media: Option<media::Media>,
     detail: String,
     page: usize,
@@ -44,6 +47,7 @@ impl State {
     }
 
     fn receive(&mut self, mut content: Content, detail: String) {
+        self.loading = None;
         if let (Some(Content::Word(old)), Content::Word(new)) = (&mut self.content, &mut content) {
             new.reuse_images(old);
         }
@@ -122,7 +126,11 @@ impl State {
             if let Ok(mut child) = std::process::Command::new("gio")
                 .arg("open")
                 .arg("--")
-                .arg(&job.path)
+                .arg(
+                    job.remote
+                        .as_deref()
+                        .map_or(job.path.as_os_str(), std::ffi::OsStr::new),
+                )
                 .spawn()
             {
                 std::thread::spawn(move || {
@@ -206,15 +214,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("Usage: sashimi FILE | sashimi --toggle FILE | sashimi --service");
             return Ok(());
         };
-        let path = std::path::absolute(PathBuf::from(path))?;
+        // Accept GIO URIs (smb://, sftp://, …) as well as paths.
+        let arg = path.to_string_lossy();
+        let uri = if arg.contains("://") {
+            arg.into_owned()
+        } else {
+            let file = gio::File::for_path(std::path::absolute(PathBuf::from(path))?);
+            gio::prelude::FileExt::uri(&file).into()
+        };
         if args.first().is_some_and(|a| a == "--toggle") {
-            return bus::toggle(&path);
+            return bus::toggle(&uri);
         }
-        let job = Job::new(path, 1, start);
+        let (path, remote) = remote::resolve(&uri);
+        let mut job = Job::new(path, 1, start);
+        job.remote = remote;
         if snapshot {
+            if let Some(uri) = &job.remote
+                && let Some((content, detail)) =
+                    remote::fetch(uri, &job.path, &|| true, &mut |_| {})?
+            {
+                state.receive(content, detail);
+                state.job = Some(job.clone());
+            }
             let mut backend = preview::Backend::default();
-            let (content, detail) = backend.load(&job, true, |_| {})?;
-            state.receive(content, detail);
+            if state.content.is_none() {
+                let (content, detail) = backend.load(&job, true, |_| {})?;
+                state.receive(content, detail);
+            }
         }
         state.job = Some(job);
     }

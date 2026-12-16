@@ -22,6 +22,8 @@ pub struct Job {
     pub start: Instant,
     pub page: usize,
     pub large: bool,
+    /// A GIO URI to copy to `path` first, when there is no usable local path.
+    pub remote: Option<String>,
 }
 
 impl Job {
@@ -33,6 +35,7 @@ impl Job {
             start,
             page: 0,
             large: false,
+            remote: None,
         }
     }
 
@@ -56,6 +59,8 @@ pub struct Loader {
     videos: Queue,
     documents: Queue,
     pdf: Queue,
+    remote: Queue,
+    app: AppHandle<State>,
 }
 
 impl Loader {
@@ -68,13 +73,16 @@ impl Loader {
             videos: lane(false),
             documents: lane(prewarm),
             pdf: lane(false),
+            remote: lane(false),
             selected,
+            app: app.clone(),
         }
     }
 
     pub fn load(&self, job: Job) {
         let ext = preview::extension(&job.path);
         let lane = match ext.as_str() {
+            _ if job.remote.is_some() => &self.remote,
             "pdf" => &self.pdf,
             e if preview::is_word(e) => &self.documents,
             e if preview::is_image(e) => &self.images,
@@ -83,6 +91,20 @@ impl Loader {
         };
         if self.selected.swap(job.id, Ordering::Relaxed) != job.id && ext != "pdf" {
             let _ = self.pdf.send(None);
+        }
+        // Slow storage (network mounts) would otherwise leave a blank window.
+        let (id, app) = (job.id, self.app.clone());
+        if job.page == 0 && !job.large {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                app.update_if(move |s, _| {
+                    let idle = s.id() == id && s.content.is_none() && s.loading.is_none();
+                    if idle {
+                        s.loading = Some("Loading…".into());
+                    }
+                    idle
+                });
+            });
         }
         let _ = lane.send(Some(job));
     }
@@ -114,6 +136,40 @@ fn worker(app: AppHandle<State>, selected: Arc<AtomicU64>, warm: bool) -> Queue 
             let current = || selected.load(Ordering::Relaxed) == id;
             if !current() {
                 continue;
+            }
+            if let Some(uri) = &job.remote {
+                let fetched = crate::remote::fetch(uri, &job.path, &current, &mut |msg| {
+                    app.update_if(move |s, _| {
+                        let shown = s.id() == id && s.content.is_none();
+                        if shown {
+                            s.loading = Some(msg);
+                        }
+                        shown
+                    });
+                });
+                let done = match fetched {
+                    Ok(None) => None,
+                    Ok(Some(listing)) => Some(listing),
+                    Err(_) if !current() => continue,
+                    Err(e) => Some((
+                        Content::Message(format!("Could not read this file: {e}")),
+                        String::new(),
+                    )),
+                };
+                if let Some((content, detail)) = done {
+                    app.update_if(move |s, tx| {
+                        if s.id() != id {
+                            return false;
+                        }
+                        s.receive(content, detail);
+                        tx.instant();
+                        true
+                    });
+                    if let Some(service) = &job.service {
+                        service.show(id, &app);
+                    }
+                    continue;
+                }
             }
             // Only the selected file may publish results, including a late full layout.
             for first in [true, false] {

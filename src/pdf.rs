@@ -1,5 +1,5 @@
 use super::preview::Result;
-use gio::prelude::*;
+use gio::glib;
 use rune::Pixels;
 use std::{collections::VecDeque, path::Path};
 
@@ -12,7 +12,8 @@ pub struct Pdf {
 
 impl Pdf {
     pub fn open(request: u64, path: &Path) -> Result<Self> {
-        let doc = poppler::Document::from_file(&gio::File::for_path(path).uri(), None)?;
+        let doc = // Not gio::File::uri(): on a gvfs FUSE path that is sftp://…, which Poppler rejects.
+        poppler::Document::from_file(&glib::filename_to_uri(path, None)?, None)?;
         if doc.n_pages() <= 0 {
             return Err("This PDF has no pages".into());
         }

@@ -71,8 +71,8 @@ pub fn size(bytes: u64) -> String {
     }
 }
 
-const ITEMS: usize = 200;
-fn listing(mut entries: Vec<Entry>, total: usize, limited: bool) -> (Content, String) {
+pub const ITEMS: usize = 200;
+pub fn listing(mut entries: Vec<Entry>, total: usize, limited: bool) -> (Content, String) {
     entries.sort_by_cached_key(|e| (!e.folder, e.name.to_lowercase()));
     let extra = if limited { "+" } else { "" };
     let suffix = if total == 1 { "" } else { "s" };

@@ -296,10 +296,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             ),
         Some(Content::Message(m)) => message(m),
         Some(_) => canvas(s, w, h),
-        None => s
-            .thumbnail
-            .as_ref()
-            .map_or_else(el, |p| el().pixels_fit(p, SurfaceFit::Fit)),
+        None => match (&s.thumbnail, &s.loading) {
+            (Some(p), _) => el().pixels_fit(p, SurfaceFit::Fit),
+            (None, Some(msg)) => message(msg),
+            (None, None) => el(),
+        },
     };
     col()
         .w_full()

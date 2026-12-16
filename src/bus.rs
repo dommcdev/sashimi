@@ -144,12 +144,7 @@ fn register(app: AppHandle<State>) -> Result<(), Box<dyn std::error::Error>> {
             }
             let (uri, parent, toggle, token) =
                 args.get::<(String, String, bool, String)>().unwrap();
-            let Some(path) = gio::File::for_uri(&uri).path() else {
-                return reply.return_dbus_error(
-                    "org.freedesktop.DBus.Error.NotSupported",
-                    "Only local files are supported",
-                );
-            };
+            let (path, remote) = crate::remote::resolve(&uri);
             let mut active = service.active.lock().unwrap();
             if toggle && active.as_ref().is_some_and(|s| s.path == path) {
                 drop(active);
@@ -168,6 +163,7 @@ fn register(app: AppHandle<State>) -> Result<(), Box<dyn std::error::Error>> {
             drop(active);
             let mut job = Job::new(path, id, start);
             job.service = Some(service.clone());
+            job.remote = remote;
             let current = job.clone();
             let loader = jobs.clone();
             let link = service.clone();
@@ -206,16 +202,15 @@ fn register(app: AppHandle<State>) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-pub fn toggle(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+pub fn toggle(uri: &str) -> Result<(), Box<dyn std::error::Error>> {
     let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)?;
-    let uri = gio::File::for_path(path).uri();
     let token = std::env::var("XDG_ACTIVATION_TOKEN").unwrap_or_default();
     bus.call_sync(
         Some(NAME),
         PATH,
         IFACE,
         "ShowFile",
-        Some(&(uri.as_str(), "", true, token).to_variant()),
+        Some(&(uri, "", true, token).to_variant()),
         None,
         gio::DBusCallFlags::NONE,
         5000,
