@@ -106,3 +106,7 @@ cargo run --release --manifest-path bench/quire/Cargo.toml -- FILE.docx ANOTHER.
 
 bench/media/make_fixtures.sh && bench/media/build.sh && python3 -I bench/media/bench.py
 ```
+
+## License
+
+MIT, see [LICENSE](LICENSE). Release builds bundle [Poppler](https://poppler.freedesktop.org/), which is GPL-licensed; its license texts ship in `licenses/poppler/` and its source is available from the Poppler project.

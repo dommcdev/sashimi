@@ -61,7 +61,9 @@ jobs:
         run: |
           d=dist/sashimi
           mkdir -p "$d/lib"
-          cp target/release/sashimi README.md "$d/"
+          cp target/release/sashimi README.md LICENSE "$d/"
+          mkdir -p "$d/licenses/poppler"
+          cp /usr/share/licenses/poppler/* "$d/licenses/poppler/"
           for lib in $(ldd "$d/sashimi" | awk '/libpoppler/ {print $3}'); do
             cp -L "$lib" "$d/lib/"
           done
