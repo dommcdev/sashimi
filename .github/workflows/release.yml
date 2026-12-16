@@ -34,7 +34,7 @@ jobs:
       - name: Install build dependencies
         run: |
           pacman -Syu --noconfirm --needed base-devel git rust pkgconf libjpeg-turbo \
-            poppler-glib cairo glib2 github-cli vulkan-swrast fontconfig ttf-liberation
+            poppler-glib cairo glib2 github-cli patchelf vulkan-swrast fontconfig ttf-liberation
 
       - uses: actions/checkout@v4
         with:
@@ -54,13 +54,40 @@ jobs:
         working-directory: sashimi
         run: cargo build --release --features tooling
 
-      - name: Smoke test (headless snapshots)
+      # Poppler changes its soname often, so it ships in lib/ next to the binary. DT_RPATH (not
+      # RUNPATH) on the binary also covers libpoppler-glib's own lookup of libpoppler.
+      - name: Package (bundling Poppler)
         working-directory: sashimi
         run: |
+          d=dist/sashimi
+          mkdir -p "$d/lib"
+          cp target/release/sashimi README.md "$d/"
+          for lib in $(ldd "$d/sashimi" | awk '/libpoppler/ {print $3}'); do
+            cp -L "$lib" "$d/lib/"
+          done
+          patchelf --force-rpath --set-rpath '$ORIGIN/lib' "$d/sashimi"
+          patchelf --force-rpath --set-rpath '$ORIGIN' "$d"/lib/*
+          echo "${GITHUB_SHA}" > "$d/VERSION"
+          tar -C dist -czf "dist/${ASSET}" sashimi
+          ls -la dist "$d" "$d/lib"
+
+      - name: Smoke test (packaged binary, system Poppler removed)
+        working-directory: sashimi
+        run: |
+          pacman -Rdd --noconfirm poppler-glib poppler
+          exe=dist/sashimi/sashimi
+          ldd "$exe" | grep poppler
+          ! ldd "$exe" | grep -q 'not found'
           mkdir -p smoke
           printf 'Hello from Sashimi CI\n' > smoke/t.txt
-          for f in smoke/t.txt README.md ../quire/README.md; do
-            target/release/sashimi --snap "smoke/$(basename "$f").png" --settle -- "$f"
+          printf '%s\n' '%PDF-1.4' '1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj' \
+            '2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj' \
+            '3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj' \
+            '4 0 obj<</Length 44>>stream' 'BT /F1 24 Tf 40 100 Td (Sashimi PDF) Tj ET' 'endstream endobj' \
+            '5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj' \
+            'trailer<</Root 1 0 R>>' '%%EOF' > smoke/t.pdf
+          for f in smoke/t.txt smoke/t.pdf README.md ../quire/README.md; do
+            "$exe" --snap "smoke/$(basename "$f").png" --settle -- "$f"
             test -s "smoke/$(basename "$f").png"
           done
 
@@ -68,15 +95,6 @@ jobs:
         with:
           name: smoke-screenshots
           path: sashimi/smoke/*.png
-
-      - name: Package
-        working-directory: sashimi
-        run: |
-          mkdir -p dist/sashimi
-          cp target/release/sashimi README.md dist/sashimi/
-          echo "${GITHUB_SHA}" > dist/sashimi/VERSION
-          tar -C dist -czf "dist/${ASSET}" sashimi
-          ls -la dist dist/sashimi
 
       - name: Publish
         working-directory: sashimi

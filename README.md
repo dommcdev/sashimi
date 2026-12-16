@@ -34,7 +34,7 @@ CI builds every push to `main` as the `nightly` release (and `v*` tags as versio
 curl -fsSL https://raw.githubusercontent.com/dommcdev/sashimi/main/install.sh | sh
 ```
 
-This installs `~/.local/bin/sashimi`, registers it as Nautilus' previewer and restarts any running copy. It needs `poppler-glib`, `libjpeg-turbo` and `cairo`, plus GStreamer for media and optionally FFmpeg for video posters. Rerun it to update, including after an Arch Poppler soname bump.
+This installs to `~/.local/lib/sashimi` (linked from `~/.local/bin/sashimi`), registers it as Nautilus' previewer and restarts any running copy. Poppler is bundled, so system Poppler updates can't break it. It needs `libjpeg-turbo`, `cairo` and `glib2`, plus GStreamer for media and optionally FFmpeg for video posters. Rerun it to update.
 
 ## Build
 
