@@ -4,7 +4,7 @@ A fast, Linux-only file previewer built on Rune, meant as a drop-in replacement 
 
 It previews:
 
-- **Images:** JPEG (including CMYK), PNG, WebP, BMP, GIF, APNG, TIFF, ICO, SVG, HEIF/HEIC. Large images are decoded at reduced size and sharpened when you zoom.
+- **Images:** JPEG (including CMYK), PNG, WebP, BMP, GIF, APNG, TIFF, ICO, SVG, HEIF/HEIC. Images show at full resolution; only those beyond 8192 px on the long edge are reduced (with a sharper render when you zoom in).
 - **PDF:** every page, via Poppler, with a high-resolution render when zoomed.
 - **Word documents:** DOCX, DOCM, DOTX, DOC, ODT and RTF, laid out by [Quire](https://github.com/dommcdev/quire). The first page shows immediately; the rest of the document follows.
 - **Video and audio:** GStreamer playback with seek, pause and mute; audio shows tags and cover art. A video shows a still first frame (freedesktop thumbnail or single-threaded FFmpeg) until playback starts.
@@ -59,7 +59,7 @@ Sashimi implements `org.gnome.NautilusPreviewer2.ShowFile(ssbs)`, `Close`, `Visi
 - One resident, windowless process; each request reuses the Rune runtime, fonts and the Quire engine.
 - Separate worker lanes for quick files, images, videos, Word documents and PDFs, so a slow file never blocks the next selection. Queued selections are coalesced and stale results are dropped.
 - The window maps once the content is ready, or after 45 ms for slow files, so the first frame usually already contains the preview.
-- JPEGs decode at reduced scale with libjpeg-turbo; large PNGs are subsampled row by row; Nautilus thumbnails are used as an immediate placeholder; recent images are cached in RAM.
+- Only images beyond 8K are reduced (JPEGs via libjpeg-turbo's DCT scaling, PNGs row by row); Nautilus thumbnails are used as an immediate placeholder; recent images are cached in RAM.
 - Rune's client-side title-bar frame is compiled out (Sashimi is borderless), which removes helper processes from every window open.
 
 Kabigon, private headless Mutter, time from `ShowFile` to the content frame:
@@ -70,7 +70,8 @@ Kabigon, private headless Mutter, time from `ShowFile` to the content frame:
 | 1000×667 JPEG | 10 ms |
 | 2-page PDF | 12 ms |
 | DOCX with drawings | 35 ms |
-| 10 MP PNG (uncached / cached) | 64 / 6 ms |
+| 4K JPEG, full resolution | 45 ms |
+| 10 MP PNG (uncached / cached) | 70 / 15 ms |
 | 1080p H.264 (poster / playing) | 53 / 186 ms |
 | MP3 | 19 ms |
 

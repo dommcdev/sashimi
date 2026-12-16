@@ -207,7 +207,7 @@ impl Backend {
                 Content::Word(Box::new(engine.load(path, first)?))
             }
             e if is_image(e) => {
-                if bytes > 192 << 20 {
+                if bytes > 1 << 30 {
                     return Err("Image exceeds the preview size limit".into());
                 }
                 let picture = if !job.large

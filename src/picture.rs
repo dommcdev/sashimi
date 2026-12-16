@@ -61,11 +61,11 @@ impl Cache {
     pub fn insert(&mut self, path: &Path, meta: &Metadata, picture: Picture) {
         self.items.push_front((Stamp::new(path, meta), picture));
         let mut bytes = 0u64;
-        self.items.truncate(12);
+        self.items.truncate(8);
         self.items.retain(|(_, p)| {
             let (w, h) = p.pixels.size();
             bytes += u64::from(w) * u64::from(h) * 4;
-            bytes <= 48 << 20
+            bytes <= 320 << 20
         });
     }
 }
@@ -118,14 +118,21 @@ pub fn thumbnail(path: &Path, meta: &Metadata) -> Option<Pixels> {
     None
 }
 
+const MAX_EDGE: u32 = 8192;
+/// 16K × 8K: beyond this, even a zoomed view is reduced.
+const MAX_PIXELS: usize = 128 << 20;
+
 pub fn load(path: &Path, ext: &str, large: bool) -> Result<Picture> {
-    let edge = if large { 4096 } else { 1600 };
+    // Native resolution: only very large images (beyond 8K) are reduced, and zooming into
+    // one asks for up to twice that. The renderer mipmaps when fitting to the window.
+    let edge = if large { MAX_EDGE * 2 } else { MAX_EDGE };
     if matches!(
         ext,
         "gif" | "webp" | "svg" | "svgz" | "apng" | "heif" | "heic"
     ) {
         let cache = rune::ImageCache::new(Arc::new(|| {}));
-        let image = cache.file(path, edge as f32, 1.);
+        // Only SVG uses the size: rasterize sharp for a large window, more when zoomed.
+        let image = cache.file(path, if large { 8192. } else { 2560. }, 1.);
         let [w, h] = image
             .wait()
             .map_err(|e| format!("Cannot decode image: {e:?}"))?;
@@ -145,14 +152,14 @@ pub fn load(path: &Path, ext: &str, large: bool) -> Result<Picture> {
         let mut decoder = ImageReader::open(path)?
             .with_guessed_format()?
             .into_decoder()?;
-        if decoder.total_bytes() > 192 << 20 {
+        if decoder.total_bytes() > 1 << 30 {
             return Err("Image too large".into());
         }
         let orientation = decoder.orientation()?;
         let full = DynamicImage::from_decoder(decoder)?;
         let dimensions = oriented(full.width(), full.height(), orientation);
         let mut image = if full.width().max(full.height()) > edge {
-            full.resize(edge, edge, image::imageops::FilterType::Nearest)
+            full.resize(edge, edge, image::imageops::FilterType::Triangle)
         } else {
             full
         };
@@ -186,7 +193,8 @@ fn scaled_png(path: &Path, edge: u32) -> Result<Option<Picture>> {
     };
     if reader
         .output_buffer_size()
-        .is_none_or(|len| len > 192 << 20)
+        // Rows stream through, so only the (bounded) output is allocated.
+        .is_none_or(|len| len > 4 << 30)
     {
         return Err("Image too large".into());
     }
@@ -242,7 +250,7 @@ fn jpeg(path: &Path, edge: u32) -> Result<(DynamicImage, (u32, u32))> {
     let data = std::fs::read(path)?;
     let mut decoder = Decompressor::new()?;
     decoder.set_scan_limit(128)?;
-    decoder.set_max_memory(Some(128 << 20))?;
+    decoder.set_max_memory(Some(1 << 30))?;
     let header = decoder.read_header(&data)?;
     let factor = [
         ScalingFactor::ONE,
@@ -251,11 +259,14 @@ fn jpeg(path: &Path, edge: u32) -> Result<(DynamicImage, (u32, u32))> {
         ScalingFactor::ONE_EIGHTH,
     ]
     .into_iter()
-    .find(|f| f.scale(header.width.max(header.height)) <= edge as usize)
+    .find(|f| {
+        f.scale(header.width.max(header.height)) <= edge as usize
+            && f.scale(header.width) * f.scale(header.height) <= MAX_PIXELS
+    })
     .unwrap_or(ScalingFactor::ONE_EIGHTH);
     decoder.set_scaling_factor(factor)?;
     let (width, height) = (factor.scale(header.width), factor.scale(header.height));
-    if width * height > 24_000_000 {
+    if width * height > MAX_PIXELS {
         return Err("Image too large".into());
     }
     let mut pixels = RgbaImage::new(width as u32, height as u32);
