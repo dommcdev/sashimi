@@ -1,0 +1,17 @@
+[package]
+name = "quirebench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Read-only path deps on a sibling Quire checkout.
+[dependencies]
+quire-formats = { path = "../../../quire/crates/quire-formats" }
+quire-layout = { path = "../../../quire/crates/quire-layout" }
+quire-pdf = { path = "../../../quire/crates/quire-pdf" }
+
+[workspace]
+
+# Same patches as Quire's workspace (parley_engine comes from Rune's fork).
+[patch.crates-io]
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "0d44733ce9b0e345f991afca745373a445ff5479" }
