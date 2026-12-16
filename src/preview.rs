@@ -16,7 +16,11 @@ pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 pub enum Content {
     Picture(Picture),
-    Pdf { pixels: Pixels, pages: usize },
+    /// Page sizes in points, and the rendered pages near the view: (index, large, pixels).
+    Pdf {
+        sizes: Vec<[f32; 2]>,
+        rendered: Vec<(usize, bool, Pixels)>,
+    },
     Word(Box<word::Word>),
     Playback(bool),
     Text(String),
@@ -164,6 +168,12 @@ pub struct Backend {
 }
 
 impl Backend {
+    /// Renders a page of the PDF that request `id` opened, if it is still open.
+    pub fn render(&mut self, id: u64, index: usize, large: bool) -> Option<Result<Pixels>> {
+        let pdf = self.pdf.as_mut().filter(|p| p.request == id)?;
+        Some(pdf.page(index, large))
+    }
+
     pub fn load(
         &mut self,
         job: &crate::Job,
@@ -188,8 +198,8 @@ impl Backend {
                 }
                 let doc = self.pdf.as_mut().unwrap();
                 Content::Pdf {
-                    pixels: doc.page(job.page, job.large)?,
-                    pages: doc.len(),
+                    rendered: vec![(0, false, doc.page(0, false)?)],
+                    sizes: doc.sizes(false),
                 }
             }
             e if is_word(e) => {

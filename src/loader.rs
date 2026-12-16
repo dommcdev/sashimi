@@ -20,10 +20,11 @@ pub struct Job {
     pub id: u64,
     pub path: PathBuf,
     pub start: Instant,
-    pub page: usize,
     pub large: bool,
     /// A GIO URI to copy to `path` first, when there is no usable local path.
     pub remote: Option<String>,
+    /// PDF pages to render for an open document, nearest first: (index, large).
+    pub pages: Vec<(usize, bool)>,
 }
 
 impl Job {
@@ -33,9 +34,9 @@ impl Job {
             path,
             id,
             start,
-            page: 0,
             large: false,
             remote: None,
+            pages: Vec::new(),
         }
     }
 
@@ -89,12 +90,17 @@ impl Loader {
             _ if crate::media::kind(&job.path) == Some(true) => &self.videos,
             _ => &self.quick,
         };
-        if self.selected.swap(job.id, Ordering::Relaxed) != job.id && ext != "pdf" {
-            let _ = self.pdf.send(None);
+        // A new selection releases the previous file's open PDF on whichever lane it isn't using.
+        if self.selected.swap(job.id, Ordering::Relaxed) != job.id {
+            for other in [&self.pdf, &self.remote] {
+                if !std::ptr::eq(other, lane) {
+                    let _ = other.send(None);
+                }
+            }
         }
         // Slow storage (network mounts) would otherwise leave a blank window.
         let (id, app) = (job.id, self.app.clone());
-        if job.page == 0 && !job.large {
+        if job.pages.is_empty() && !job.large {
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(250));
                 app.update_if(move |s, _| {
@@ -116,6 +122,7 @@ impl Loader {
             .is_ok()
         {
             let _ = self.pdf.send(None);
+            let _ = self.remote.send(None);
         }
     }
 }
@@ -127,7 +134,8 @@ fn worker(app: AppHandle<State>, selected: Arc<AtomicU64>, warm: bool) -> Queue 
         if warm {
             backend.engine = Some(word::Engine::new());
         }
-        while let Ok(next) = recv.recv() {
+        let mut pending = None;
+        while let Some(next) = pending.take().or_else(|| recv.recv().ok()) {
             let Some(job) = recv.try_iter().last().unwrap_or(next) else {
                 backend.pdf = None;
                 continue;
@@ -135,6 +143,10 @@ fn worker(app: AppHandle<State>, selected: Arc<AtomicU64>, warm: bool) -> Queue 
             let id = job.id;
             let current = || selected.load(Ordering::Relaxed) == id;
             if !current() {
+                continue;
+            }
+            if !job.pages.is_empty() {
+                pending = pages(&mut backend, &job, &recv, &app);
                 continue;
             }
             if let Some(uri) = &job.remote {
@@ -209,12 +221,11 @@ fn worker(app: AppHandle<State>, selected: Arc<AtomicU64>, warm: bool) -> Queue 
                 };
                 let more = first && matches!(&content, Content::Word(doc) if !doc.complete());
                 let poster = !has_thumb && matches!(content, Content::Playback(true));
-                let (page, large) = (job.page, job.large);
-                if first && page == 0 && !large {
+                if first && !job.large {
                     eprintln!("request {id}: content ready in {:?}", job.start.elapsed());
                 }
                 app.update_if(move |s, tx| {
-                    if s.id() != id || s.page != page {
+                    if s.id() != id {
                         return false;
                     }
                     s.receive(content, detail);
@@ -223,6 +234,22 @@ fn worker(app: AppHandle<State>, selected: Arc<AtomicU64>, warm: bool) -> Queue 
                 });
                 if let Some(service) = &job.service {
                     service.show(id, &app);
+                }
+                // The first page went out laid out as if all pages were its size; correct that.
+                if first
+                    && let Some(pdf) = backend.pdf.as_ref().filter(|p| p.request == id)
+                    && let sizes = pdf.sizes(true)
+                    && sizes.windows(2).any(|w| w[0] != w[1])
+                {
+                    app.update_if(move |s, _| match &mut s.content {
+                        Some(Content::Pdf { sizes: old, .. })
+                            if s.job.as_ref().is_some_and(|j| j.id == id) =>
+                        {
+                            *old = sizes;
+                            true
+                        }
+                        _ => false,
+                    });
                 }
                 if poster
                     && current()
@@ -243,4 +270,35 @@ fn worker(app: AppHandle<State>, selected: Arc<AtomicU64>, warm: bool) -> Queue 
         }
     });
     send
+}
+
+/// Renders a PDF job's pages one by one, posting each as it lands, until a newer job arrives
+/// (returned so the worker takes it next).
+fn pages(
+    backend: &mut Backend,
+    job: &Job,
+    recv: &mpsc::Receiver<Option<Job>>,
+    app: &AppHandle<State>,
+) -> Option<Option<Job>> {
+    let id = job.id;
+    for &(index, large) in &job.pages {
+        if let Ok(next) = recv.try_recv() {
+            return Some(next);
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            backend.render(id, index, large)
+        }));
+        match result {
+            Ok(Some(Ok(pixels))) => {
+                app.update_if(move |s, _| s.id() == id && s.receive_page(index, large, pixels));
+            }
+            Ok(Some(Err(e))) => eprintln!("Page {} failed: {e}", index + 1),
+            Ok(None) => break,
+            Err(_) => {
+                backend.pdf = None;
+                break;
+            }
+        }
+    }
+    None
 }
