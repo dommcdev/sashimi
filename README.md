@@ -26,6 +26,16 @@ Spreadsheets and slides are not supported yet.
 | Arrow keys | Next/previous file in Nautilus; otherwise page or seek |
 | k or p, m, j / l | Play/pause, mute, seek ±10 s |
 
+## Install
+
+CI builds every push to `main` as the `nightly` release (and `v*` tags as versioned releases) on current Arch Linux. With a logged-in `gh`:
+
+```sh
+gh api repos/dommcdev/sashimi/contents/install.sh -H 'Accept: application/vnd.github.raw' | sh
+```
+
+This installs `~/.local/bin/sashimi`, registers it as Nautilus' previewer and restarts any running copy. It needs `poppler-glib`, `libjpeg-turbo` and `cairo`, plus GStreamer for media and optionally FFmpeg for video posters. Rerun it to update, including after an Arch Poppler soname bump.
+
 ## Build
 
 Requires Rust, pkg-config, libjpeg-turbo, GLib/GIO, Cairo, Poppler GLib, GStreamer (at run time) and Rune's Linux build dependencies. FFmpeg is optional (video posters). Quire must be checked out next to this repository:

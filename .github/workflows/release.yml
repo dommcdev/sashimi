@@ -1,0 +1,96 @@
+# Builds Sashimi and publishes it as a GitHub release:
+#   push to main → the rolling "nightly" pre-release
+#   push a v* tag → a versioned release
+#
+# Built in an Arch Linux container, so it links the same Poppler, libjpeg-turbo, Cairo and GLib
+# as an up-to-date Arch system. Quire is checked out next to Sashimi (Cargo.toml uses ../quire).
+# Install with install.sh.
+name: release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["**.md", "bench/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  ASSET: sashimi-x86_64-linux.tar.gz
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    timeout-minutes: 60
+    steps:
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git rust pkgconf libjpeg-turbo \
+            poppler-glib cairo glib2 github-cli vulkan-swrast fontconfig ttf-liberation
+
+      - uses: actions/checkout@v4
+        with:
+          path: sashimi
+
+      - uses: actions/checkout@v4
+        with:
+          repository: dommcdev/quire
+          path: quire
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: sashimi
+          shared-key: release
+
+      - name: Build
+        working-directory: sashimi
+        run: cargo build --release --features tooling
+
+      - name: Smoke test (headless snapshots)
+        working-directory: sashimi
+        run: |
+          mkdir -p smoke
+          printf 'Hello from Sashimi CI\n' > smoke/t.txt
+          for f in smoke/t.txt README.md ../quire/README.md; do
+            target/release/sashimi --snap "smoke/$(basename "$f").png" --settle -- "$f"
+            test -s "smoke/$(basename "$f").png"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smoke-screenshots
+          path: sashimi/smoke/*.png
+
+      - name: Package
+        working-directory: sashimi
+        run: |
+          mkdir -p dist/sashimi
+          cp target/release/sashimi README.md dist/sashimi/
+          echo "${GITHUB_SHA}" > dist/sashimi/VERSION
+          tar -C dist -czf "dist/${ASSET}" sashimi
+          ls -la dist dist/sashimi
+
+      - name: Publish
+        working-directory: sashimi
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config --global --add safe.directory "$PWD"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF_NAME}"
+            gh release create "$tag" "dist/${ASSET}" --title "Sashimi $tag" --generate-notes
+          else
+            tag=nightly
+            gh release delete "$tag" --yes --cleanup-tag || true
+            gh release create "$tag" "dist/${ASSET}" --prerelease --target "${GITHUB_SHA}" \
+              --title "Nightly (${GITHUB_SHA::7})" \
+              --notes "Latest build of main at ${GITHUB_SHA}. Install: gh api repos/dommcdev/sashimi/contents/install.sh -H 'Accept: application/vnd.github.raw' | sh"
+          fi
