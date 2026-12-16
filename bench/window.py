@@ -41,7 +41,9 @@ def trace(pipe, frames):
         m = re.search(r"wl_surface[#@](\d+)\.(attach|commit|destroy)\(", line)
         if not m or m[1] not in surfaces:
             if "request " in line and (
-                "content ready" in line or "content drawn" in line
+                "content ready" in line
+                or "content drawn" in line
+                or "thumbnail drawn" in line
             ):
                 print(line.strip(), file=sys.stderr)
             continue

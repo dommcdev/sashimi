@@ -1,0 +1,190 @@
+use crate::{
+    State,
+    preview::{self, Backend, Content},
+    word,
+};
+use rune::AppHandle;
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    time::Instant,
+};
+
+#[derive(Clone)]
+pub struct Job {
+    pub service: Option<crate::bus::Service>,
+    pub id: u64,
+    pub path: PathBuf,
+    pub start: Instant,
+    pub page: usize,
+    pub large: bool,
+}
+
+impl Job {
+    pub fn new(path: PathBuf, id: u64, start: Instant) -> Self {
+        Self {
+            service: None,
+            path,
+            id,
+            start,
+            page: 0,
+            large: false,
+        }
+    }
+
+    pub fn name(&self) -> String {
+        self.path
+            .file_name()
+            .unwrap_or(self.path.as_os_str())
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+type Queue = mpsc::Sender<Option<Job>>;
+
+// Do not make a text preview wait behind a large image, PDF, or Quire layout.
+#[derive(Clone)]
+pub struct Loader {
+    selected: Arc<AtomicU64>,
+    quick: Queue,
+    images: Queue,
+    videos: Queue,
+    documents: Queue,
+    pdf: Queue,
+}
+
+impl Loader {
+    pub fn new(app: AppHandle<State>, prewarm: bool) -> Self {
+        let selected = Arc::new(AtomicU64::new(0));
+        let lane = |warm| worker(app.clone(), selected.clone(), warm);
+        Self {
+            quick: lane(false),
+            images: lane(false),
+            videos: lane(false),
+            documents: lane(prewarm),
+            pdf: lane(false),
+            selected,
+        }
+    }
+
+    pub fn load(&self, job: Job) {
+        let ext = preview::extension(&job.path);
+        let lane = match ext.as_str() {
+            "pdf" => &self.pdf,
+            e if preview::is_word(e) => &self.documents,
+            e if preview::is_image(e) => &self.images,
+            _ if crate::media::kind(&job.path) == Some(true) => &self.videos,
+            _ => &self.quick,
+        };
+        if self.selected.swap(job.id, Ordering::Relaxed) != job.id && ext != "pdf" {
+            let _ = self.pdf.send(None);
+        }
+        let _ = lane.send(Some(job));
+    }
+
+    pub fn close(&self, id: u64) {
+        if self
+            .selected
+            .compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            let _ = self.pdf.send(None);
+        }
+    }
+}
+
+fn worker(app: AppHandle<State>, selected: Arc<AtomicU64>, warm: bool) -> Queue {
+    let (send, recv) = mpsc::channel::<Option<Job>>();
+    std::thread::spawn(move || {
+        let mut backend = Backend::default();
+        if warm {
+            backend.engine = Some(word::Engine::new());
+        }
+        while let Ok(next) = recv.recv() {
+            let Some(job) = recv.try_iter().last().unwrap_or(next) else {
+                backend.pdf = None;
+                continue;
+            };
+            let id = job.id;
+            let current = || selected.load(Ordering::Relaxed) == id;
+            if !current() {
+                continue;
+            }
+            // Only the selected file may publish results, including a late full layout.
+            for first in [true, false] {
+                let mut has_thumb = false;
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    backend.load(&job, first, |thumb| {
+                        has_thumb = true;
+                        app.update_if(move |s, _| {
+                            if s.id() != id || s.content.is_some() {
+                                return false;
+                            }
+                            s.thumbnail = Some(thumb);
+                            true
+                        });
+                        if let Some(service) = &job.service {
+                            service.show(id, &app);
+                        }
+                    })
+                }));
+                if !current() {
+                    break;
+                }
+                let result = match result {
+                    Ok(result) => result,
+                    Err(_) => {
+                        backend = Backend::default();
+                        Err("The file could not be decoded".into())
+                    }
+                };
+                let (content, detail) = match result {
+                    Ok(loaded) => loaded,
+                    Err(e) if !first || job.large => {
+                        eprintln!("Detail preview failed: {e}");
+                        break;
+                    }
+                    Err(e) => (Content::Message(e.to_string()), String::new()),
+                };
+                let more = first && matches!(&content, Content::Word(doc) if !doc.complete());
+                let poster = !has_thumb && matches!(content, Content::Playback(true));
+                let (page, large) = (job.page, job.large);
+                if first && page == 0 && !large {
+                    eprintln!("request {id}: content ready in {:?}", job.start.elapsed());
+                }
+                app.update_if(move |s, tx| {
+                    if s.id() != id || s.page != page {
+                        return false;
+                    }
+                    s.receive(content, detail);
+                    tx.instant();
+                    true
+                });
+                if let Some(service) = &job.service {
+                    service.show(id, &app);
+                }
+                if poster
+                    && current()
+                    && let Some(frame) = crate::media::poster(&job.path)
+                {
+                    app.update_if(move |s, _| {
+                        if s.id() != id || s.media.as_ref().is_some_and(|m| m.ready()) {
+                            return false;
+                        }
+                        s.thumbnail = Some(frame);
+                        true
+                    });
+                }
+                if !more {
+                    break;
+                }
+            }
+        }
+    });
+    send
+}

@@ -5,20 +5,26 @@ edition = "2024"
 
 [dependencies]
 cairo-rs = "0.22"
-image = { version = "0.25", default-features = false, features = ["png", "gif", "webp", "bmp"] }
+image = { version = "0.25", default-features = false, features = ["png", "gif", "webp", "bmp", "tiff", "ico"] }
+png = "0.18"
+zip = { version = "2.6", default-features = false, features = ["deflate"] }
+quire-formats = { path = "../quire/crates/quire-formats" }
+quire-layout = { path = "../quire/crates/quire-layout" }
+quire-model = { path = "../quire/crates/quire-model" }
+quire-rune = { path = "../quire/crates/quire-rune" }
+lofty = { version = "0.26", default-features = false }
 zune-core = "0.5"
 zune-jpeg = "0.5"
 turbojpeg = { version = "1.6", default-features = false, features = ["pkg-config"] }
 gio = "0.22"
 poppler-rs = "0.26"
-rune = { git = "https://github.com/anomalyco/rune", rev = "0d44733ce9b0e345f991afca745373a445ff5479" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "0d44733ce9b0e345f991afca745373a445ff5479", default-features = false, features = ["accessibility", "dbus", "embedded-fonts", "media", "png", "svg", "heif", "x11"] }
 
 [features]
 tooling = ["rune/tooling"]
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "0d44733ce9b0e345f991afca745373a445ff5479" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "0d44733ce9b0e345f991afca745373a445ff5479" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "0d44733ce9b0e345f991afca745373a445ff5479" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "0d44733ce9b0e345f991afca745373a445ff5479" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "0d44733ce9b0e345f991afca745373a445ff5479" }

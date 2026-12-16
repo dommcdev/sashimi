@@ -1,31 +1,74 @@
 # Sashimi
 
-A Linux-only Rune previewer. The prototype shows JPEG, PNG, WebP, BMP, still GIF, the first page of a PDF, or the first 16 KiB of UTF-8 text. Space, Escape, **q** or × closes it. Video, audio and Quire are benchmarked separately; they aren't wired into the viewer yet.
+A fast, Linux-only file previewer built on Rune, meant as a drop-in replacement for GNOME Sushi (Nautilus' Space-bar preview).
+
+It previews:
+
+- **Images:** JPEG (including CMYK), PNG, WebP, BMP, GIF, APNG, TIFF, ICO, SVG, HEIF/HEIC. Large images are decoded at reduced size and sharpened when you zoom.
+- **PDF:** every page, via Poppler, with a high-resolution render when zoomed.
+- **Word documents:** DOCX, DOCM, DOTX, DOC, ODT and RTF, laid out by [Quire](https://github.com/dommcdev/quire). The first page shows immediately; the rest of the document follows.
+- **Video and audio:** GStreamer playback with seek, pause and mute; audio shows tags and cover art. A video shows a still first frame (freedesktop thumbnail or single-threaded FFmpeg) until playback starts.
+- **Text** (first 64 KiB, UTF-8/UTF-16), **folders** and **ZIP-based archives** (as listings).
+
+Spreadsheets and slides are not supported yet.
 
 ![Sashimi displaying the synthetic photo fixture](bench/preview.png)
 
-## Try it
+## Controls
 
-Build with Rust, pkg-config, libjpeg-turbo, GLib/GIO, Cairo, Poppler GLib and Rune's Linux build dependencies.
+| Key | Action |
+|---|---|
+| Space, Escape, q | Close |
+| Enter, o | Open in the default app |
+| f | Toggle fullscreen |
+| + / − / 0 | Zoom in / out / fit (also wheel, pinch, double-click; drag to pan) |
+| PgUp / PgDn, [ / ], Home / End | Change page |
+| Arrow keys | Next/previous file in Nautilus; otherwise page or seek |
+| k or p, m, j / l | Play/pause, mute, seek ±10 s |
+
+## Build
+
+Requires Rust, pkg-config, libjpeg-turbo, GLib/GIO, Cairo, Poppler GLib, GStreamer (at run time) and Rune's Linux build dependencies. FFmpeg is optional (video posters). Quire must be checked out next to this repository:
 
 ```sh
+git clone https://github.com/dommcdev/quire ../quire
 cargo build --release
-target/release/sashimi /path/to/photo.jpg
+target/release/sashimi /path/to/file
 ```
 
-For Nautilus 51, `./nautilus.sh enable` installs a per-user D-Bus activation file pointing at this checkout's release binary. `./nautilus.sh disable` removes it. Log out and back in if the previous service is running. Only one previewer owns the name at once. Other file managers can bind the standalone command to a shortcut; for fast repeat previews they can call `ShowFile` on the resident service instead.
+## Nautilus
 
-The adapter implements `org.gnome.NautilusPreviewer2.ShowFile(ssbs)`, `Close`, `Visible`, `ParentHandle` and arrow-key `SelectionEvent`. It forwards activation tokens. Native transient parenting to the exported Wayland/X11 handle is still pending; a tiling compositor may tile the window. No remote URIs, file-management actions, spreadsheets or slides.
+For Nautilus 51, `./nautilus.sh enable` installs a per-user D-Bus activation file pointing at this checkout's release binary; `./nautilus.sh disable` removes it. Log out and back in if Sushi is still running, since only one previewer can own the name at a time.
 
-The service starts windowless, keeps Rune alive, decodes off the UI thread, coalesces queued selections and rejects stale completions. A slow file can still occupy the worker until it returns. This prototype uses in-process libraries, not Sushi's image sandbox.
+Sashimi implements `org.gnome.NautilusPreviewer2.ShowFile(ssbs)`, `Close`, `Visible`, `ParentHandle` and arrow-key `SelectionEvent`, and forwards activation tokens. Other file managers can bind `sashimi FILE` to a shortcut, or `sashimi --toggle FILE` to reuse the resident service for faster repeat previews. Native transient parenting is not implemented yet, so a tiling compositor may tile the window (Hyprland: float `initial_title = "^Sashimi$"`). Remote URIs are not supported.
+
+## How it stays fast
+
+- One resident, windowless process; each request reuses the Rune runtime, fonts and the Quire engine.
+- Separate worker lanes for quick files, images, videos, Word documents and PDFs, so a slow file never blocks the next selection. Queued selections are coalesced and stale results are dropped.
+- The window maps once the content is ready, or after 45 ms for slow files, so the first frame usually already contains the preview.
+- JPEGs decode at reduced scale with libjpeg-turbo; large PNGs are subsampled row by row; Nautilus thumbnails are used as an immediate placeholder; recent images are cached in RAM.
+- Rune's client-side title-bar frame is compiled out (Sashimi is borderless), which removes helper processes from every window open.
+
+Kabigon, private headless Mutter, time from `ShowFile` to the content frame:
+
+| File | Drawn |
+|---|---|
+| Text, after the first window | 6 ms |
+| 1000×667 JPEG | 10 ms |
+| 2-page PDF | 12 ms |
+| DOCX with drawings | 35 ms |
+| 10 MP PNG (uncached / cached) | 64 / 6 ms |
+| 1080p H.264 (poster / playing) | 53 / 186 ms |
+| MP3 | 19 ms |
 
 ## Reproduce
 
-See [measurements and recommendations](bench/RESULTS.md). Run from this directory. Window tests need Mutter, PyGObject and a working Wayland graphics stack. They run a private session bus and compositor. Set `SWITCH=1` for selection changes instead of closing after each file.
+See [measurements and recommendations](bench/RESULTS.md). Run from this directory. Window tests need Mutter, PyGObject and a working Wayland graphics stack; they use a private session bus and compositor. Set `SWITCH=1` for selection changes instead of closing after each file.
 
 ```sh
 dbus-run-session -- mutter --headless --no-x11 --virtual-monitor 1280x900 \
-  --wayland-display sashimi-test -- python3 bench/window.py sashimi IMAGE PDF IMAGE
+  --wayland-display sashimi-test -- python3 bench/window.py sashimi FILE...
 # Replace sashimi with sushi, standalone, loupe, papers or mpv as appropriate.
 
 (
@@ -41,18 +84,15 @@ WAYLAND_DISPLAY=sashimi-test dbus-run-session -- mutter --headless --no-x11 \
 )
 ```
 
+`target/release/sashimi --snap OUT.png --settle -- FILE` (built with `--features tooling`) renders one preview to a PNG without a compositor.
+
 Backend probes (separate dependencies from the viewer):
 
 ```sh
 cc -O3 bench/images.c -o target/images $(pkg-config --cflags --libs gdk-pixbuf-2.0 vips libturbojpeg glycin-2)
 target/images PHOTO.jpg
-target/images PHOTO.png
 
-# Quire as a sibling checkout; the first argument pays for engine initialization.
 cargo run --release --manifest-path bench/quire/Cargo.toml -- FILE.docx ANOTHER.docx
 
-# FFmpeg, GStreamer, mpv development libraries and FFmpeg encoders.
-bench/media/make_fixtures.sh
-bench/media/build.sh
-python3 -I bench/media/bench.py
+bench/media/make_fixtures.sh && bench/media/build.sh && python3 -I bench/media/bench.py
 ```

@@ -1,5 +1,6 @@
-use super::{AppHandle, Job, State, worker};
+use super::{Job, Loader, State};
 use gio::{glib, prelude::*};
+use rune::AppHandle;
 use std::{
     cell::Cell,
     collections::HashMap,
@@ -25,6 +26,7 @@ const XML: &str = r#"<node><interface name="org.gnome.NautilusPreviewer2">
 </interface></node>"#;
 
 struct Selection {
+    token: Option<String>,
     path: PathBuf,
     parent: String,
     id: u64,
@@ -37,6 +39,26 @@ pub(super) struct Service {
 }
 
 impl Service {
+    // The worker and the slow-file deadline race to map the window. Only the
+    // current selection can claim its activation token, and only once.
+    pub fn show(&self, id: u64, app: &AppHandle<State>) {
+        let mut active = self.active.lock().unwrap();
+        if let Some(s) = active.as_mut()
+            && s.id == id
+            && let Some(token) = s.token.take()
+        {
+            app.activate(token);
+        }
+    }
+
+    fn close(&self, app: &AppHandle<State>, jobs: &Loader) {
+        if let Some(s) = self.active.lock().unwrap().take() {
+            jobs.close(s.id);
+            self.changed(None);
+            app.close();
+        }
+    }
+
     pub fn select(&self, direction: u32) {
         let _ = self.bus.emit_signal(
             None,
@@ -97,7 +119,7 @@ fn register(app: AppHandle<State>) -> Result<(), Box<dyn std::error::Error>> {
         active: Arc::default(),
     };
     let visible = service.active.clone();
-    let jobs = worker(app.clone());
+    let jobs = Loader::new(app.clone(), true);
     let serial = Cell::new(0u64);
     let iface = gio::DBusNodeInfo::for_xml(XML)?
         .lookup_interface(IFACE)
@@ -117,7 +139,7 @@ fn register(app: AppHandle<State>) -> Result<(), Box<dyn std::error::Error>> {
         .method_call(move |_, _, _, _, method, args, reply| {
             let start = Instant::now();
             if method == "Close" {
-                app.close();
+                service.close(&app, &jobs);
                 return reply.return_value(None);
             }
             let (uri, parent, toggle, token) =
@@ -130,32 +152,39 @@ fn register(app: AppHandle<State>) -> Result<(), Box<dyn std::error::Error>> {
             };
             let mut active = service.active.lock().unwrap();
             if toggle && active.as_ref().is_some_and(|s| s.path == path) {
-                app.close();
+                drop(active);
+                service.close(&app, &jobs);
                 return reply.return_value(None);
             }
             let id = serial.get() + 1;
             serial.set(id);
             service.changed(Some(&parent));
             *active = Some(Selection {
+                token: Some(token),
                 path: path.clone(),
                 parent,
                 id,
             });
             drop(active);
-            let job = Job { path, id, start };
-            let name = job.name();
+            let mut job = Job::new(path, id, start);
+            job.service = Some(service.clone());
+            let current = job.clone();
+            let loader = jobs.clone();
             let link = service.clone();
-            app.update(move |s, _| {
-                *s = State {
-                    name,
-                    request: id,
-                    started: Some(start),
-                    service: Some(link),
-                    ..State::default()
-                }
+            app.update(move |s, tx| {
+                s.reset();
+                s.job = Some(current);
+                s.service = Some(link);
+                s.loader = Some(loader);
+                tx.instant();
             });
-            let _ = jobs.send(job);
-            app.activate(token);
+            jobs.load(job);
+            let deadline = app.clone();
+            let link = service.clone();
+            glib::MainContext::ref_thread_default().spawn_local(async move {
+                glib::timeout_future(std::time::Duration::from_millis(45)).await;
+                link.show(id, &deadline);
+            });
             reply.return_value(None);
         })
         .build()?;
@@ -174,5 +203,23 @@ fn register(app: AppHandle<State>) -> Result<(), Box<dyn std::error::Error>> {
     if result.get::<(u32,)>() != Some((1,)) {
         return Err("Preview service already in use".into());
     }
+    Ok(())
+}
+
+pub fn toggle(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)?;
+    let uri = gio::File::for_path(path).uri();
+    let token = std::env::var("XDG_ACTIVATION_TOKEN").unwrap_or_default();
+    bus.call_sync(
+        Some(NAME),
+        PATH,
+        IFACE,
+        "ShowFile",
+        Some(&(uri.as_str(), "", true, token).to_variant()),
+        None,
+        gio::DBusCallFlags::NONE,
+        5000,
+        gio::Cancellable::NONE,
+    )?;
     Ok(())
 }
